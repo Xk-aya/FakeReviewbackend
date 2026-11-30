@@ -1,0 +1,279 @@
+"""
+Train all classifiers and evaluate — Fake Review Detection System
+
+Modes:
+  1. Within-dataset hold-out evaluation (Amazon, 80/20 split)
+  3. Cross-dataset testing (Amazon <-> Yelp) — requires datasets/yelp_spam.csv
+  2. Refit on combined data (Amazon + Yelp) and save model package
+     (model/ensemble_model.pkl)
+
+Usage:
+    cd backend
+    python train_models.py
+
+Note: GradientBoosting is slow (hours on this dataset size) and needs ~2-3 GB
+of free RAM while training — close IntelliJ IDEA / browsers before running.
+"""
+import csv
+import os
+import shutil
+from pathlib import Path
+
+import joblib
+import numpy as np
+from sklearn.ensemble import GradientBoostingClassifier
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
+                             precision_score, recall_score, roc_auc_score)
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import FeatureUnion, Pipeline
+from sklearn.svm import LinearSVC
+
+from features import TextFeatureExtractor
+
+BACKEND_DIR = Path(__file__).parent
+AMAZON_CSV = BACKEND_DIR / "fake reviews dataset.csv"
+YELP_CSV = BACKEND_DIR / "datasets" / "yelp_spam.csv"
+MODEL_PATH = BACKEND_DIR / "model" / "ensemble_model.pkl"
+
+RANDOM_STATE = 42
+
+# ============================================================================
+# CLASSIFIERS
+# ============================================================================
+CLASSIFIERS = {
+    "TF-IDF + LinearSVC (Baseline)": Pipeline([
+        ('tfidf', TfidfVectorizer(max_features=8000, ngram_range=(1, 2), stop_words='english')),
+        ('clf', LinearSVC()),
+    ]),
+    "TF-IDF + LogisticRegression": Pipeline([
+        ('tfidf', TfidfVectorizer(max_features=8000, ngram_range=(1, 2), stop_words='english')),
+        ('clf', LogisticRegression(max_iter=1000, random_state=RANDOM_STATE)),
+    ]),
+    "TF-IDF + GradientBoosting": Pipeline([
+        ('tfidf', TfidfVectorizer(max_features=8000, ngram_range=(1, 2), stop_words='english')),
+        ('clf', GradientBoostingClassifier(n_estimators=100, random_state=RANDOM_STATE)),
+    ]),
+}
+
+
+# ============================================================================
+# DATA LOADING
+# ============================================================================
+def load_amazon_csv(path=AMAZON_CSV):
+    """Amazon fake reviews dataset. CG = computer-generated (fake=1), OR = original (genuine=0)."""
+    texts, labels = [], []
+    with open(path, encoding='utf-8') as f:
+        for row in csv.DictReader(f):
+            t = (row.get('text_') or '').strip()
+            lab = (row.get('label') or '').strip().upper()
+            if not t or lab not in ('CG', 'OR'):
+                continue
+            texts.append(t)
+            labels.append(1 if lab == 'CG' else 0)
+    return texts, np.array(labels)
+
+
+def load_generic_csv(path, text_col='text', label_col='label'):
+    """Generic two-column CSV loader (e.g. Yelp: text,label with 1=fake, 0=genuine)."""
+    texts, labels = [], []
+    with open(path, encoding='utf-8') as f:
+        for row in csv.DictReader(f):
+            t = (row.get(text_col) or '').strip()
+            if not t:
+                continue
+            labels.append(int(row[label_col]))
+            texts.append(t)
+    return texts, np.array(labels)
+
+
+# ============================================================================
+# MULTI-SIGNAL ENSEMBLE (the system's own model)
+# Fuses: word TF-IDF + char n-grams + linguistic features via meta-classifier
+# ============================================================================
+class MultiSignalEnsemble:
+    def __init__(self):
+        self.feature_union = FeatureUnion([
+            ('word_tfidf', TfidfVectorizer(max_features=8000, ngram_range=(1, 2), stop_words='english')),
+            ('char_tfidf', TfidfVectorizer(analyzer='char_wb', ngram_range=(3, 5), max_features=5000)),
+            ('linguistic', TextFeatureExtractor()),
+        ])
+        self.clf_svc = LinearSVC()
+        self.clf_lr = LogisticRegression(max_iter=1000, random_state=RANDOM_STATE)
+        self.meta_classifier = LogisticRegression(random_state=RANDOM_STATE)
+
+    def _meta_features(self, texts, fit=False):
+        X = self.feature_union.fit_transform(texts) if fit else self.feature_union.transform(texts)
+        return np.column_stack([
+            self.clf_svc.decision_function(X),
+            self.clf_lr.decision_function(X),
+        ])
+
+    def fit(self, texts, y):
+        X = self.feature_union.fit_transform(texts)
+        self.clf_svc.fit(X, y)
+        self.clf_lr.fit(X, y)
+        self.meta_classifier.fit(self._meta_features(texts, fit=False), y)
+        return self
+
+    def predict(self, texts):
+        return self.meta_classifier.predict(self._meta_features(texts))
+
+    def predict_proba(self, texts):
+        return self.meta_classifier.predict_proba(self._meta_features(texts))
+
+
+# ============================================================================
+# EVALUATION HELPERS
+# ============================================================================
+def evaluate_predictions(name, y_true, y_pred, y_proba=None):
+    entry = {
+        'model': name,
+        'accuracy': round(float(accuracy_score(y_true, y_pred)), 4),
+        'precision': round(float(precision_score(y_true, y_pred, zero_division=0)), 4),
+        'recall': round(float(recall_score(y_true, y_pred, zero_division=0)), 4),
+        'f1': round(float(f1_score(y_true, y_pred, zero_division=0)), 4),
+        'confusion': confusion_matrix(y_true, y_pred).tolist(),
+    }
+    if y_proba is not None:
+        try:
+            entry['auc'] = round(float(roc_auc_score(y_true, y_proba[:, 1])), 4)
+        except Exception:
+            pass
+    return entry
+
+
+def cross_dataset_evaluation(dataA, nameA, dataB, nameB):
+    """Train every classifier on dataset A, test on dataset B."""
+    texts_tr, y_tr = dataA
+    texts_te, y_te = dataB
+    results = []
+    print(f"\n  Train: {nameA} ({len(y_tr)} samples) → Test: {nameB} ({len(y_te)} samples)")
+    for model_name, clf in CLASSIFIERS.items():
+        print(f"    [{model_name}] training...", flush=True)
+        clf.fit(texts_tr, y_tr)
+        y_pred = clf.predict(texts_te)
+        entry = evaluate_predictions(f"{model_name} ({nameA}→{nameB})", y_te, y_pred)
+        results.append(entry)
+        print(f"    {model_name}: F1={entry['f1']}", flush=True)
+    print("    [Multi-Signal Ensemble] training...", flush=True)
+    ens = MultiSignalEnsemble().fit(texts_tr, y_tr)
+    y_pred = ens.predict(texts_te)
+    entry = evaluate_predictions(
+        f"Multi-Signal Ensemble ({nameA}→{nameB})", y_te, y_pred, ens.predict_proba(texts_te))
+    results.append(entry)
+    print(f"    Multi-Signal Ensemble: F1={entry['f1']}", flush=True)
+    return results
+
+
+# ============================================================================
+# MAIN
+# ============================================================================
+def main():
+    all_results = []
+
+    # ------------------------------------------------------------------
+    # Load datasets
+    # ------------------------------------------------------------------
+    amazon = load_amazon_csv()
+    print(f"[Load] Amazon: {len(amazon[1])} reviews "
+          f"({int(amazon[1].sum())} fake / {int((1 - amazon[1]).sum())} genuine)")
+
+    yelp = None
+    yelp_path = Path(__file__).parent / "datasets" / "yelp_spam.csv"
+    if yelp_path.exists():
+        yelp = load_generic_csv(str(yelp_path), text_col="text", label_col="label")
+        print(f"[Load] Yelp: {len(yelp[1])} reviews "
+              f"({int(yelp[1].sum())} fake / {int((1 - yelp[1]).sum())} genuine)")
+    else:
+        print(f"[Load] Yelp dataset not found at {yelp_path} — only Amazon will be used.")
+
+    # ------------------------------------------------------------------
+    # Mode 1: Within-dataset hold-out evaluation (Amazon)
+    # ------------------------------------------------------------------
+    print("=" * 60)
+    print("MODE 1: Within-Dataset Hold-Out Evaluation (Amazon)")
+    print("=" * 60)
+    X_train, X_test, y_train, y_test = train_test_split(
+        amazon[0], amazon[1], test_size=0.2, random_state=RANDOM_STATE, stratify=amazon[1])
+    print(f"[Split] Train: {len(y_train)} | Test: {len(y_test)}")
+
+    for model_name, clf in CLASSIFIERS.items():
+        print(f"  [{model_name}] training...", flush=True)
+        clf.fit(X_train, y_train)
+        y_pred = clf.predict(X_test)
+        entry = evaluate_predictions(model_name, y_test, y_pred)
+        all_results.append(entry)
+        print(f"  {model_name}: F1={entry['f1']} Acc={entry['accuracy']}", flush=True)
+
+    print("  [Multi-Signal Ensemble] training...", flush=True)
+    ensemble = MultiSignalEnsemble().fit(X_train, y_train)
+    y_pred = ensemble.predict(X_test)
+    entry = evaluate_predictions("Multi-Signal Ensemble", y_test, y_pred,
+                                 ensemble.predict_proba(X_test))
+    all_results.append(entry)
+    print(f"  Multi-Signal Ensemble: F1={entry['f1']} Acc={entry['accuracy']}", flush=True)
+
+    # ------------------------------------------------------------------
+    # Mode 3: Cross-Dataset
+    # ------------------------------------------------------------------
+    print("\n" + "=" * 60)
+    print("MODE 3: Cross-Dataset Testing (Amazon ↔ Yelp)")
+    print("=" * 60)
+    if yelp is not None:
+        cd_results = cross_dataset_evaluation(amazon, "Amazon", yelp, "Yelp")
+        all_results.extend(cd_results)
+        cd_results = cross_dataset_evaluation(yelp, "Yelp", amazon, "Amazon")
+        all_results.extend(cd_results)
+    else:
+        print(f"\n[Skip] Yelp dataset not found at {yelp_path}. Skipping cross-dataset testing.")
+
+    # ------------------------------------------------------------------
+    # Mode 2: Refit on combined data (Amazon + Yelp) and save package
+    # ------------------------------------------------------------------
+    print("\n" + "=" * 60)
+    print("MODE 2: Refit on Combined Data & Save Model Package")
+    print("=" * 60)
+    if yelp is not None:
+        all_texts = amazon[0] + yelp[0]
+        all_labels = np.concatenate([amazon[1], yelp[1]])
+        print(f"[Fit] Training data: Amazon {len(amazon[1])} + Yelp {len(yelp[1])} "
+              f"= {len(all_labels)} reviews")
+    else:
+        all_texts, all_labels = amazon
+        print(f"[Fit] Training data: Amazon only ({len(all_labels)} reviews)")
+
+    final_ensemble = MultiSignalEnsemble().fit(all_texts, all_labels)
+    print("[Fit] Ensemble trained")
+    final_baseline = CLASSIFIERS["TF-IDF + LinearSVC (Baseline)"].fit(all_texts, all_labels)
+    print("[Fit] Baseline trained")
+
+    package = {
+        'feature_union': final_ensemble.feature_union,
+        'clf_svc': final_ensemble.clf_svc,
+        'clf_lr': final_ensemble.clf_lr,
+        'meta_classifier': final_ensemble.meta_classifier,
+        'baseline': final_baseline,
+        'category_means': {},
+        'evaluation': all_results,
+    }
+
+    MODEL_PATH.parent.mkdir(exist_ok=True)
+    backup_path = MODEL_PATH.with_name("ensemble_model.backup.pkl")
+    if MODEL_PATH.exists():
+        shutil.copy2(MODEL_PATH, backup_path)
+        print(f"[Save] Existing model backed up to {backup_path.name}")
+
+    tmp_path = MODEL_PATH.with_name("ensemble_model.tmp.pkl")
+    joblib.dump(package, tmp_path)
+    joblib.load(tmp_path)  # verify the package loads before replacing
+    os.replace(tmp_path, MODEL_PATH)
+    print(f"[Save] Model package saved to {MODEL_PATH}")
+    print(f"[Save] {len(all_results)} evaluation entries included")
+
+    print("\n[Done] Training complete. Restart the backend to load the new model.")
+
+
+if __name__ == "__main__":
+    main()
