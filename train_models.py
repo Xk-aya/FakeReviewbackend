@@ -16,6 +16,7 @@ of free RAM while training — close IntelliJ IDEA / browsers before running.
 """
 import csv
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -49,7 +50,7 @@ CLASSIFIERS = {
     ]),
     "TF-IDF + LogisticRegression": Pipeline([
         ('tfidf', TfidfVectorizer(max_features=8000, ngram_range=(1, 2), stop_words='english')),
-        ('clf', LogisticRegression(max_iter=1000, random_state=RANDOM_STATE)),
+        ('clf', LogisticRegression(max_iter=2000, random_state=RANDOM_STATE)),
     ]),
     "TF-IDF + GradientBoosting": Pipeline([
         ('tfidf', TfidfVectorizer(max_features=8000, ngram_range=(1, 2), stop_words='english')),
@@ -88,6 +89,16 @@ def load_generic_csv(path, text_col='text', label_col='label'):
     return texts, np.array(labels)
 
 
+def normalize_texts(texts):
+    """Lowercase + strip punctuation — matches the Yelp dataset's preprocessed format.
+
+    The Yelp CSV ships with lowercase, punctuation-free text while Amazon is raw.
+    Cross-dataset testing normalizes BOTH sides so it measures domain shift,
+    not format mismatch. The production model still trains on raw text.
+    """
+    return [re.sub(r'[^\w\s]', ' ', t.lower()) for t in texts]
+
+
 # ============================================================================
 # MULTI-SIGNAL ENSEMBLE (the system's own model)
 # Fuses: word TF-IDF + char n-grams + linguistic features via meta-classifier
@@ -100,8 +111,8 @@ class MultiSignalEnsemble:
             ('linguistic', TextFeatureExtractor()),
         ])
         self.clf_svc = LinearSVC()
-        self.clf_lr = LogisticRegression(max_iter=1000, random_state=RANDOM_STATE)
-        self.meta_classifier = LogisticRegression(random_state=RANDOM_STATE)
+        self.clf_lr = LogisticRegression(max_iter=2000, random_state=RANDOM_STATE)
+        self.meta_classifier = LogisticRegression(max_iter=2000, random_state=RANDOM_STATE)
 
     def _meta_features(self, texts, fit=False):
         X = self.feature_union.fit_transform(texts) if fit else self.feature_union.transform(texts)
@@ -144,24 +155,25 @@ def evaluate_predictions(name, y_true, y_pred, y_proba=None):
     return entry
 
 
-def cross_dataset_evaluation(dataA, nameA, dataB, nameB):
+def cross_dataset_evaluation(dataA, nameA, dataB, nameB, normalized=False):
     """Train every classifier on dataset A, test on dataset B."""
     texts_tr, y_tr = dataA
     texts_te, y_te = dataB
+    suffix = " (normalized)" if normalized else ""
     results = []
     print(f"\n  Train: {nameA} ({len(y_tr)} samples) → Test: {nameB} ({len(y_te)} samples)")
     for model_name, clf in CLASSIFIERS.items():
         print(f"    [{model_name}] training...", flush=True)
         clf.fit(texts_tr, y_tr)
         y_pred = clf.predict(texts_te)
-        entry = evaluate_predictions(f"{model_name} ({nameA}→{nameB})", y_te, y_pred)
+        entry = evaluate_predictions(f"{model_name} ({nameA}→{nameB}){suffix}", y_te, y_pred)
         results.append(entry)
         print(f"    {model_name}: F1={entry['f1']}", flush=True)
     print("    [Multi-Signal Ensemble] training...", flush=True)
     ens = MultiSignalEnsemble().fit(texts_tr, y_tr)
     y_pred = ens.predict(texts_te)
     entry = evaluate_predictions(
-        f"Multi-Signal Ensemble ({nameA}→{nameB})", y_te, y_pred, ens.predict_proba(texts_te))
+        f"Multi-Signal Ensemble ({nameA}→{nameB}){suffix}", y_te, y_pred, ens.predict_proba(texts_te))
     results.append(entry)
     print(f"    Multi-Signal Ensemble: F1={entry['f1']}", flush=True)
     return results
@@ -222,9 +234,13 @@ def main():
     print("MODE 3: Cross-Dataset Testing (Amazon ↔ Yelp)")
     print("=" * 60)
     if yelp is not None:
-        cd_results = cross_dataset_evaluation(amazon, "Amazon", yelp, "Yelp")
+        print("\n  [Note] Cross-dataset uses NORMALIZED text (lowercase, no punctuation) on "
+              "both datasets, to isolate domain shift from format mismatch.")
+        amazon_norm = (normalize_texts(amazon[0]), amazon[1])
+        yelp_norm = (normalize_texts(yelp[0]), yelp[1])
+        cd_results = cross_dataset_evaluation(amazon_norm, "Amazon", yelp_norm, "Yelp", normalized=True)
         all_results.extend(cd_results)
-        cd_results = cross_dataset_evaluation(yelp, "Yelp", amazon, "Amazon")
+        cd_results = cross_dataset_evaluation(yelp_norm, "Yelp", amazon_norm, "Amazon", normalized=True)
         all_results.extend(cd_results)
     else:
         print(f"\n[Skip] Yelp dataset not found at {yelp_path}. Skipping cross-dataset testing.")

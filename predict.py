@@ -127,3 +127,5 @@ def get_reason_tags(text: str) -> list[str]:
         reasons.append("Repetitive wording")
 
     return reasons
+
+# backend reload trigger (pkl updated by train_models.py)
