@@ -2,12 +2,35 @@
 FastAPI backend — Fake Review Detection System (Demo 2)
 Features: single prediction, batch, URL analysis, evaluation dashboard
 """
+import os
+from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional
 from predict import predict_single, predict_batch, get_evaluation, get_reason_tags
+from pymongo import MongoClient
+from bson import ObjectId
 import re
+import json
+
+# ============================================================================
+# MONGODB CONNECTION (optional — browser data falls back to browser_data.json)
+# ============================================================================
+MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
+DB_NAME = os.getenv("DB_NAME", "fake_review_db")
+
+mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=2000)
+db = mongo_client[DB_NAME]
+
+
+def mongo_available() -> bool:
+    """True if MongoDB is reachable within the short selection timeout."""
+    try:
+        mongo_client.admin.command("ping")
+        return True
+    except Exception:
+        return False
 
 app = FastAPI(title="Fake Review Detector API v2", version="2.0")
 app.add_middleware(
@@ -17,7 +40,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
 
 class SingleReviewRequest(BaseModel):
     text: str
@@ -71,9 +93,26 @@ MOCK_PRODUCTS = {
 }
 
 
+# ============================================================================
+# PRODUCT DATABASE (from browser_data.json)
+# ============================================================================
+BROWSER_DATA_PATH = Path(__file__).parent / "model" / "browser_data.json"
+_browser_db = None
+
+def get_browser_db():
+    global _browser_db
+    if _browser_db is None:
+        if BROWSER_DATA_PATH.exists():
+            with open(BROWSER_DATA_PATH, 'r', encoding='utf-8') as f:
+                _browser_db = json.load(f)
+        else:
+            _browser_db = {"tree": [], "products": {}}
+    return _browser_db
+
+
 @app.get("/")
 def root():
-    return {"status": "Fake Review Detector API v2 running", "features": ["predict", "batch", "url", "evaluate"]}
+    return {"status": "Fake Review Detector API v2 running", "features": ["predict", "batch", "url", "browser", "evaluate"]}
 
 
 @app.post("/predict")
@@ -171,4 +210,102 @@ def evaluate():
     return {
         "evaluation_results": results,
         "note": "Evaluated on 20% hold-out test set (8,086 reviews). Ensemble uses TF-IDF + Linguistic + Character features fused via meta-classifier.",
+    }
+# ============================================================================
+# PRODUCT BROWSER ENDPOINTS
+# Serve from MongoDB when available, otherwise fall back to browser_data.json
+# ============================================================================
+@app.get("/browser/categories")
+def browser_categories():
+    """Return 3-level category tree."""
+    if mongo_available():
+        categories = list(db.categories.find({}, {"_id": 0}))
+        return {"categories": categories}
+
+    tree = get_browser_db().get("tree", [])
+    categories = [
+        {
+            "id": cat["id"],
+            "name": cat["name"],
+            "subcategories": [
+                {"id": sub["id"], "name": sub["name"]}
+                for sub in cat.get("subcategories", [])
+            ],
+        }
+        for cat in tree
+    ]
+    return {"categories": categories}
+
+
+@app.get("/browser/products")
+def browser_products(subcategory: str):
+    """Return product list for a given subcategory."""
+    if mongo_available():
+        products = list(db.products.find(
+            {"subcategory_id": subcategory},
+            {"_id": 0, "id": 1, "name": 1, "asin": 1, "stats": 1}
+        ))
+        return {"subcategory": subcategory, "products": products}
+
+    browser_db = get_browser_db()
+    product_ids = []
+    for cat in browser_db.get("tree", []):
+        for sub in cat.get("subcategories", []):
+            if sub["id"] == subcategory:
+                product_ids = sub.get("product_ids", [])
+
+    products = browser_db.get("products", {})
+    return {
+        "subcategory": subcategory,
+        "products": [
+            {k: products[pid][k] for k in ("id", "name", "asin", "stats") if k in products[pid]}
+            for pid in product_ids
+            if pid in products
+        ],
+    }
+
+
+@app.get("/browser/product/{product_id}")
+def browser_product(product_id: str):
+    """Return full product with reviews."""
+    if mongo_available():
+        prod = db.products.find_one({"id": product_id}, {"_id": 0})
+        if not prod:
+            return {"error": "Product not found"}, 404
+
+        reviews = list(db.reviews.find(
+            {"product_id": product_id},
+            {"_id": 0, "text": 1, "rating": 1, "title": 1,
+             "prediction": 1, "reasons": 1}
+        ))
+
+        return {
+            "id": prod["id"],
+            "name": prod["name"],
+            "asin": prod.get("asin", ""),
+            "stats": prod.get("stats", {}),
+            "reviews": reviews
+        }
+
+    prod = get_browser_db().get("products", {}).get(product_id)
+    if not prod:
+        return {"error": "Product not found"}, 404
+
+    return {
+        "id": prod["id"],
+        "name": prod["name"],
+        "asin": prod.get("asin", ""),
+        "stats": prod.get("stats", {}),
+        "reviews": prod.get("reviews", []),
+    }
+
+
+@app.get("/health")
+def health_check():
+    mongo_status = "connected" if mongo_available() else "unavailable (using browser_data.json fallback)"
+    return {
+        "status": "ok",
+        "database": DB_NAME,
+        "mongodb": mongo_status,
+        "browser_data": "loaded" if get_browser_db().get("products") else "empty",
     }
