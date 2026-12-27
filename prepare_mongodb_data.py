@@ -26,11 +26,11 @@ db.reviews.drop()
 CATEGORY_TREE = [
     {
         "id": "personal_care",
-        "name": "个人护理",
+        "name": "Beauty & Personal Care",
         "subcategories": [
             {
                 "id": "beauty_skincare",
-                "name": "美容护肤",
+                "name": "Skincare",
                 "source": "All_Beauty",
                 "product_names": [
                     "L'Oreal Paris Revitalift Moisturizer", "Neutrogena Hydro Boost Gel-Cream",
@@ -67,11 +67,11 @@ CATEGORY_TREE = [
     },
     {
         "id": "clothing",
-        "name": "服飾",
+        "name": "Fashion",
         "subcategories": [
             {
                 "id": "clothing_accessories",
-                "name": "服裝配飾",
+                "name": "Clothing, Shoes & Accessories",
                 "source": "Clothing_Shoes_and_Jewelry",
                 "product_names": [
                     "Nike Air Force 1 '07 White", "Levi's 501 Original Fit Jeans",
@@ -106,11 +106,11 @@ CATEGORY_TREE = [
     },
     {
         "id": "food",
-        "name": "食品",
+        "name": "Food & Beverages",
         "subcategories": [
             {
                 "id": "food_beverage",
-                "name": "食品飲料",
+                "name": "Groceries, Drinks & Snacks",
                 "source": "Grocery_and_Gourmet_Food",
                 "product_names": [
                     "Starbucks Medium Roast Ground Coffee — Pike Place", "Kirkland Signature Organic Almond Butter",
@@ -144,11 +144,11 @@ CATEGORY_TREE = [
     },
     {
         "id": "electronics",
-        "name": "電子產品",
+        "name": "Electronics",
         "subcategories": [
             {
                 "id": "electronics_accessories",
-                "name": "電子配件",
+                "name": "Tech Gadgets & Accessories",
                 "source": "Electronics",
                 "product_names": [
                     "Apple AirPods Pro (2nd Generation)", "Sony WH-1000XM5 Wireless Noise Canceling Headphones",
@@ -183,11 +183,11 @@ CATEGORY_TREE = [
     },
     {
         "id": "home",
-        "name": "家居",
+        "name": "Home & Living",
         "subcategories": [
             {
                 "id": "home_kitchen",
-                "name": "家居廚房",
+                "name": "Kitchen Appliances & Cookware",
                 "source": "Home_and_Kitchen",
                 "product_names": [
                     "Dyson V15 Detect Cordless Vacuum Cleaner", "Shark NV360 Navigator Lift-Away Deluxe Upright Vacuum",
@@ -234,38 +234,83 @@ def load_csv_reviews(csv_path):
         reader = csv_module.DictReader(f)
         for row in reader:
             text = row.get('text_') or row.get('text') or ''
-            if text:
-                reviews.append({"text": text})
+            label = (row.get('label') or '').strip().upper()
+            if text and label in ('CG', 'OR'):
+                reviews.append({
+                    "text": text,
+                    "label": 1 if label == 'CG' else 0,  # 1 = fake, 0 = genuine
+                })
     return reviews
+
+
+def product_fake_ratio():
+    """Realistic per-product fake-review burden: most products are mostly
+    genuine, a minority show heavy manipulation. Tuned against the model's
+    measured catch rate (0.978) and false-positive rate (0.069), so the
+    predicted suspicious% lands as: <15% trusted / 15-30% mixed / >30% flagged.
+    """
+    roll = random.random()
+    if roll < 0.50:
+        return random.uniform(0.02, 0.08)    # displayed ~8-14%: Highly Trusted
+    if roll < 0.85:
+        return random.uniform(0.10, 0.25)    # displayed ~16-30%: Mixed
+    return random.uniform(0.30, 0.60)        # displayed ~34-62%: Suspicious
+
+
+def fake_rating():
+    """Fake reviews are mostly 5-star (they exist to boost the product)."""
+    return float(5 if random.random() < 0.8 else 4)
+
+
+def genuine_rating():
+    """Genuine reviews follow a realistic mixed distribution."""
+    return float(random.choices([1, 2, 3, 4, 5], weights=[5, 10, 15, 30, 40])[0])
 
 
 def generate_products(sub_id, all_reviews, target_count=50, reviews_per_product_range=(20, 50)):
     sub = SUBCATEGORY_MAP[sub_id]
     product_names = sub["product_names"]
-    sub_reviews = [r for r in all_reviews if r.get("text")]
-    random.shuffle(sub_reviews)
+    fake_pool = [r for r in all_reviews if r["label"] == 1]
+    real_pool = [r for r in all_reviews if r["label"] == 0]
+    random.shuffle(fake_pool)
+    random.shuffle(real_pool)
+    fake_idx = 0
+    real_idx = 0
 
-    review_idx = 0
+    def draw(pool, idx):
+        if idx >= len(pool):
+            idx = 0
+            random.shuffle(pool)
+        return pool[idx], idx + 1
+
     products = []
     reviews_to_insert = []
 
     for i in range(target_count):
         pid = f"{sub_id}_{i+1:03d}"
         n_reviews = random.randint(*reviews_per_product_range)
-        prod_reviews = []
+        ratio = product_fake_ratio()
+        n_fake = min(n_reviews, max(0, round(n_reviews * ratio)))
+        n_real = n_reviews - n_fake
 
-        for _ in range(n_reviews):
-            if review_idx >= len(sub_reviews):
-                review_idx = 0
-                random.shuffle(sub_reviews)
-            r = sub_reviews[review_idx]
-            review_idx += 1
+        prod_reviews = []
+        for _ in range(n_fake):
+            r, fake_idx = draw(fake_pool, fake_idx)
             prod_reviews.append({
                 "product_id": pid,
                 "text": r["text"],
-                "rating": float(random.choice([1, 2, 3, 4, 5])),
+                "rating": fake_rating(),
                 "title": "",
             })
+        for _ in range(n_real):
+            r, real_idx = draw(real_pool, real_idx)
+            prod_reviews.append({
+                "product_id": pid,
+                "text": r["text"],
+                "rating": genuine_rating(),
+                "title": "",
+            })
+        random.shuffle(prod_reviews)
 
         products.append({
             "id": pid,

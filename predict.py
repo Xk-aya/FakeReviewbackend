@@ -1,11 +1,16 @@
 """
 Fake Review Prediction Module — Multi-Signal Ensemble
 Fuses: TF-IDF + Linguistic features + Character n-grams + Meta-classifier
+The meta-classifier scores SVC + LR decision functions plus linguistic cues,
+and the fake/genuine label uses the threshold tuned during training.
 """
 import joblib
 import numpy as np
 from pathlib import Path
 import re
+from sklearn.pipeline import Pipeline
+
+from features import TextFeatureExtractor
 
 MODEL_PATH = Path(__file__).parent / "model" / "ensemble_model.pkl"
 _pkg = joblib.load(MODEL_PATH)
@@ -16,6 +21,35 @@ _clf_lr = _pkg["clf_lr"]
 _meta_clf = _pkg["meta_classifier"]
 _baseline = _pkg["baseline"]
 _cat_mean = _pkg["category_means"]
+_threshold = float(_pkg.get("threshold", 0.5))
+_ling_extractor = TextFeatureExtractor()
+
+# CJK character ranges (Chinese / Japanese / Korean). The model is trained on
+# English reviews only; CJK input has no TF-IDF coverage and gets misclassified
+# with false confidence, so we detect it and answer honestly instead.
+_CJK_RE = re.compile(r'[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]')
+
+LANGUAGE_NOTICE = (
+    "This demo model is trained on English reviews only "
+    "(Amazon + Yelp datasets). Please paste an English review."
+)
+
+
+def _meta_input_dim() -> int:
+    """Meta-classifier input width (2 for legacy models, 13 for upgraded)."""
+    est = _meta_clf.named_steps["clf"] if isinstance(_meta_clf, Pipeline) else _meta_clf
+    return int(est.n_features_in_)
+
+
+def _meta_features(X_combined, texts):
+    """Meta-classifier input: SVC + LR decision scores, plus the 11
+    linguistic features for upgraded models."""
+    svc_dec = _clf_svc.decision_function(X_combined)
+    lr_dec = _clf_lr.decision_function(X_combined)
+    if _meta_input_dim() > 2:
+        ling = _ling_extractor.transform(texts)
+        return np.column_stack([svc_dec, lr_dec, ling])
+    return np.column_stack([svc_dec, lr_dec])
 
 
 def _extract_meta_features(text):
@@ -40,13 +74,23 @@ def predict_single(text: str, rating: float = None, category: str = None, use_en
     # Build features
     X_combined = _feature_union.transform([text])
 
+    if _CJK_RE.search(text):
+        return {
+            "label": "unknown",
+            "confidence": None,
+            "proba_fake": None,
+            "use_ensemble": use_ensemble,
+            "language_notice": LANGUAGE_NOTICE,
+            "signals": {"svc_signal": None, "lr_signal": None},
+        }
+
     if use_ensemble:
         svc_dec = _clf_svc.decision_function(X_combined)[0]
         lr_dec = _clf_lr.decision_function(X_combined)[0]
-        meta_X = np.array([[svc_dec, lr_dec]])
-        pred = _meta_clf.predict(meta_X)[0]
+        meta_X = _meta_features(X_combined, [text])
         proba = _meta_clf.predict_proba(meta_X)[0]
         proba_fake = float(proba[1])
+        pred = 1 if proba_fake >= _threshold else 0
     else:
         pred = _baseline.predict([text])[0]
         dec = _baseline.decision_function([text])[0]
@@ -56,7 +100,6 @@ def predict_single(text: str, rating: float = None, category: str = None, use_en
     confidence = proba_fake if pred == 1 else (1 - proba_fake)
 
     # Signal contributions (approximate from meta weights)
-    meta_weights = _meta_clf.coef_[0]
     signals = {
         "svc_signal": round(float(1 / (1 + np.exp(-svc_dec * 0.5))), 4) if use_ensemble else None,
         "lr_signal": round(float(1 / (1 + np.exp(-lr_dec * 0.5))), 4) if use_ensemble else None,
@@ -76,11 +119,9 @@ def predict_batch(texts: list[str], use_ensemble: bool = True) -> list[dict]:
     X_combined = _feature_union.transform(texts)
 
     if use_ensemble:
-        svc_dec = _clf_svc.decision_function(X_combined).reshape(-1, 1)
-        lr_dec = _clf_lr.decision_function(X_combined).reshape(-1, 1)
-        meta_X = np.hstack([svc_dec, lr_dec])
-        preds = _meta_clf.predict(meta_X)
+        meta_X = _meta_features(X_combined, texts)
         probas = _meta_clf.predict_proba(meta_X)
+        preds = (probas[:, 1] >= _threshold).astype(int)
     else:
         preds = _baseline.predict(texts)
         decs = _baseline.decision_function(texts)
@@ -95,6 +136,12 @@ def predict_batch(texts: list[str], use_ensemble: bool = True) -> list[dict]:
         label = "fake" if pred == 1 else "genuine"
         confidence = proba_fake if pred == 1 else (1 - proba_fake)
         results.append({"label": label, "confidence": round(float(confidence), 4)})
+
+    # Override CJK items: the model cannot judge non-English text honestly.
+    for i, text in enumerate(texts):
+        if _CJK_RE.search(text):
+            results[i] = {"label": "unknown", "confidence": None,
+                          "language_notice": LANGUAGE_NOTICE}
     return results
 
 
@@ -105,6 +152,8 @@ def get_evaluation() -> dict:
 
 def get_reason_tags(text: str) -> list[str]:
     """Generate human-readable reason tags for a review."""
+    if _CJK_RE.search(text):
+        return []
     reasons = []
     t = text.lower()
     f = _extract_meta_features(text)
@@ -129,3 +178,7 @@ def get_reason_tags(text: str) -> list[str]:
     return reasons
 
 # backend reload trigger (pkl updated by train_models.py)
+
+# reload trigger 2: evaluation list updated (multi-domain entries)
+
+# reload trigger 3: upgraded model (13-dim meta + threshold)

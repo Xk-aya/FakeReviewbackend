@@ -3,8 +3,10 @@ Train all classifiers and evaluate — Fake Review Detection System
 
 Modes:
   1. Within-dataset hold-out evaluation (Amazon, 80/20 split)
-  3. Cross-dataset testing (Amazon <-> Yelp) — requires datasets/yelp_spam.csv
-  2. Refit on combined data (Amazon + Yelp) and save model package
+  2. Cross-dataset testing (Amazon <-> Yelp, normalized text) — requires
+     datasets/yelp_spam.csv
+  3. Multi-domain training: combined 80% of both domains, per-domain hold-out test
+  4. Refit on combined data (Amazon + Yelp) and save model package
      (model/ensemble_model.pkl)
 
 Usage:
@@ -22,13 +24,15 @@ from pathlib import Path
 
 import joblib
 import numpy as np
-from sklearn.ensemble import GradientBoostingClassifier
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
                              precision_score, recall_score, roc_auc_score)
 from sklearn.model_selection import train_test_split
+from sklearn.naive_bayes import MultinomialNB
 from sklearn.pipeline import FeatureUnion, Pipeline
+from sklearn.preprocessing import StandardScaler
 from sklearn.svm import LinearSVC
 
 from features import TextFeatureExtractor
@@ -55,6 +59,14 @@ CLASSIFIERS = {
     "TF-IDF + GradientBoosting": Pipeline([
         ('tfidf', TfidfVectorizer(max_features=8000, ngram_range=(1, 2), stop_words='english')),
         ('clf', GradientBoostingClassifier(n_estimators=100, random_state=RANDOM_STATE)),
+    ]),
+    "TF-IDF + MultinomialNB": Pipeline([
+        ('tfidf', TfidfVectorizer(max_features=8000, ngram_range=(1, 2), stop_words='english')),
+        ('clf', MultinomialNB()),
+    ]),
+    "TF-IDF + RandomForest": Pipeline([
+        ('tfidf', TfidfVectorizer(max_features=8000, ngram_range=(1, 2), stop_words='english')),
+        ('clf', RandomForestClassifier(n_estimators=200, random_state=RANDOM_STATE, n_jobs=-1)),
     ]),
 }
 
@@ -104,6 +116,15 @@ def normalize_texts(texts):
 # Fuses: word TF-IDF + char n-grams + linguistic features via meta-classifier
 # ============================================================================
 class MultiSignalEnsemble:
+    """Multi-signal ensemble.
+
+    Meta-classifier inputs (13 dims):
+      - SVC and LR raw decision scores on the fused feature union
+      - 11 linguistic features (hype words, exclamation ratio, caps, etc.)
+    The linguistic signals let the meta learner catch promotional patterns
+    that TF-IDF alone under-weights on short reviews.
+    """
+
     def __init__(self):
         self.feature_union = FeatureUnion([
             ('word_tfidf', TfidfVectorizer(max_features=8000, ngram_range=(1, 2), stop_words='english')),
@@ -112,20 +133,28 @@ class MultiSignalEnsemble:
         ])
         self.clf_svc = LinearSVC()
         self.clf_lr = LogisticRegression(max_iter=2000, random_state=RANDOM_STATE)
-        self.meta_classifier = LogisticRegression(max_iter=2000, random_state=RANDOM_STATE)
+        self.meta_classifier = Pipeline([
+            ('scale', StandardScaler()),
+            ('clf', LogisticRegression(max_iter=2000, random_state=RANDOM_STATE)),
+        ])
+        self._ling = TextFeatureExtractor()
 
-    def _meta_features(self, texts, fit=False):
-        X = self.feature_union.fit_transform(texts) if fit else self.feature_union.transform(texts)
+    def _meta_features(self, texts, X=None):
+        if X is None:
+            X = self.feature_union.transform(texts)
+        ling = self._ling.fit_transform(texts) if not hasattr(self._ling, '_fitted') else self._ling.transform(texts)
+        self._ling._fitted = True
         return np.column_stack([
             self.clf_svc.decision_function(X),
             self.clf_lr.decision_function(X),
+            ling,
         ])
 
     def fit(self, texts, y):
         X = self.feature_union.fit_transform(texts)
         self.clf_svc.fit(X, y)
         self.clf_lr.fit(X, y)
-        self.meta_classifier.fit(self._meta_features(texts, fit=False), y)
+        self.meta_classifier.fit(self._meta_features(texts, X), y)
         return self
 
     def predict(self, texts):
@@ -133,6 +162,42 @@ class MultiSignalEnsemble:
 
     def predict_proba(self, texts):
         return self.meta_classifier.predict_proba(self._meta_features(texts))
+
+
+# ============================================================================
+# MULTI-DOMAIN TRAINING EVALUATION
+# Train on the combined 80% of both domains, test on each domain's hold-out 20%.
+# This is the setting the production model uses (raw text, both datasets).
+# ============================================================================
+def multi_domain_evaluation(amazon, yelp):
+    amz_tr, amz_te, amz_ytr, amz_yte = train_test_split(
+        amazon[0], amazon[1], test_size=0.2, random_state=RANDOM_STATE, stratify=amazon[1])
+    yp_tr, yp_te, yp_ytr, yp_yte = train_test_split(
+        yelp[0], yelp[1], test_size=0.2, random_state=RANDOM_STATE, stratify=yelp[1])
+
+    train_texts = list(amz_tr) + list(yp_tr)
+    train_labels = np.concatenate([amz_ytr, yp_ytr])
+    print(f"\n  Train: combined Amazon {len(amz_ytr)} + Yelp {len(yp_ytr)} = {len(train_labels)}")
+    print("  Test:  each domain's held-out 20% (raw text, production setting)")
+
+    results = []
+    for model_name, clf in CLASSIFIERS.items():
+        print(f"    [{model_name}] training...", flush=True)
+        clf.fit(train_texts, train_labels)
+        for name, texts, y in (("Amazon", amz_te, amz_yte), ("Yelp", yp_te, yp_yte)):
+            y_pred = clf.predict(texts)
+            entry = evaluate_predictions(f"{model_name} (Combined→{name})", y, y_pred)
+            results.append(entry)
+            print(f"    {model_name} → {name}: F1={entry['f1']}", flush=True)
+    print("    [Multi-Signal Ensemble] training...", flush=True)
+    ens = MultiSignalEnsemble().fit(train_texts, train_labels)
+    for name, texts, y in (("Amazon", amz_te, amz_yte), ("Yelp", yp_te, yp_yte)):
+        y_pred = ens.predict(texts)
+        entry = evaluate_predictions(
+            f"Multi-Signal Ensemble (Combined→{name})", y, y_pred, ens.predict_proba(texts))
+        results.append(entry)
+        print(f"    Multi-Signal Ensemble → {name}: F1={entry['f1']}", flush=True)
+    return results
 
 
 # ============================================================================
@@ -219,19 +284,35 @@ def main():
         all_results.append(entry)
         print(f"  {model_name}: F1={entry['f1']} Acc={entry['accuracy']}", flush=True)
 
+    # Tune the fake/genuine decision threshold on a validation slice of the
+    # training data (no test leakage), then fit the final ensemble on all of
+    # X_train and evaluate with the tuned threshold.
+    print("  [Multi-Signal Ensemble] tuning decision threshold...", flush=True)
+    sub_tr, val_t, sub_ytr, val_y = train_test_split(
+        X_train, y_train, test_size=0.2, random_state=RANDOM_STATE, stratify=y_train)
+    tmp_ens = MultiSignalEnsemble().fit(sub_tr, sub_ytr)
+    val_proba = tmp_ens.predict_proba(val_t)[:, 1]
+    best_t, best_f1 = 0.5, -1.0
+    for t in np.arange(0.05, 0.95, 0.01):
+        f1 = f1_score(val_y, (val_proba >= t).astype(int))
+        if f1 > best_f1:
+            best_t, best_f1 = float(t), f1
+    threshold = round(best_t, 2)
+    print(f"  [Tune] Decision threshold = {threshold} (validation F1 = {best_f1:.4f})", flush=True)
+
     print("  [Multi-Signal Ensemble] training...", flush=True)
     ensemble = MultiSignalEnsemble().fit(X_train, y_train)
-    y_pred = ensemble.predict(X_test)
-    entry = evaluate_predictions("Multi-Signal Ensemble", y_test, y_pred,
-                                 ensemble.predict_proba(X_test))
+    y_proba = ensemble.predict_proba(X_test)[:, 1]
+    y_pred = (y_proba >= threshold).astype(int)
+    entry = evaluate_predictions("Multi-Signal Ensemble", y_test, y_pred, y_proba)
     all_results.append(entry)
-    print(f"  Multi-Signal Ensemble: F1={entry['f1']} Acc={entry['accuracy']}", flush=True)
+    print(f"  Multi-Signal Ensemble: F1={entry['f1']} Acc={entry['accuracy']} (threshold={threshold})", flush=True)
 
     # ------------------------------------------------------------------
-    # Mode 3: Cross-Dataset
+    # Mode 2: Cross-Dataset
     # ------------------------------------------------------------------
     print("\n" + "=" * 60)
-    print("MODE 3: Cross-Dataset Testing (Amazon ↔ Yelp)")
+    print("MODE 2: Cross-Dataset Testing (Amazon ↔ Yelp)")
     print("=" * 60)
     if yelp is not None:
         print("\n  [Note] Cross-dataset uses NORMALIZED text (lowercase, no punctuation) on "
@@ -242,14 +323,23 @@ def main():
         all_results.extend(cd_results)
         cd_results = cross_dataset_evaluation(yelp_norm, "Yelp", amazon_norm, "Amazon", normalized=True)
         all_results.extend(cd_results)
+
+        # --------------------------------------------------------------
+        # Mode 3: Multi-Domain Training
+        # --------------------------------------------------------------
+        print("\n" + "=" * 60)
+        print("MODE 3: Multi-Domain Training (Combined 80% → Per-Domain Hold-Out)")
+        print("=" * 60)
+        md_results = multi_domain_evaluation(amazon, yelp)
+        all_results.extend(md_results)
     else:
         print(f"\n[Skip] Yelp dataset not found at {yelp_path}. Skipping cross-dataset testing.")
 
     # ------------------------------------------------------------------
-    # Mode 2: Refit on combined data (Amazon + Yelp) and save package
+    # Mode 4: Refit on combined data (Amazon + Yelp) and save package
     # ------------------------------------------------------------------
     print("\n" + "=" * 60)
-    print("MODE 2: Refit on Combined Data & Save Model Package")
+    print("MODE 4: Refit on Combined Data & Save Model Package")
     print("=" * 60)
     if yelp is not None:
         all_texts = amazon[0] + yelp[0]
@@ -272,6 +362,7 @@ def main():
         'meta_classifier': final_ensemble.meta_classifier,
         'baseline': final_baseline,
         'category_means': {},
+        'threshold': threshold,
         'evaluation': all_results,
     }
 

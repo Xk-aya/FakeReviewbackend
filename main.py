@@ -209,7 +209,12 @@ def evaluate():
     results = get_evaluation()
     return {
         "evaluation_results": results,
-        "note": "Evaluated on 20% hold-out test set (8,086 reviews). Ensemble uses TF-IDF + Linguistic + Character features fused via meta-classifier.",
+        "note": (
+            "Within-dataset: 20% hold-out of Amazon (40,432 reviews). "
+            "Cross-dataset: train on one domain, test on the other (normalized text). "
+            "Combined: trained on 80% of Amazon + Yelp, tested on each domain's hold-out. "
+            "Ensemble fuses TF-IDF + Linguistic + Character features via a meta-classifier."
+        ),
     }
 # ============================================================================
 # PRODUCT BROWSER ENDPOINTS
