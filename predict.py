@@ -135,7 +135,11 @@ def predict_batch(texts: list[str], use_ensemble: bool = True) -> list[dict]:
             proba_fake = 1 / (1 + np.exp(-decs[i] * 0.5))
         label = "fake" if pred == 1 else "genuine"
         confidence = proba_fake if pred == 1 else (1 - proba_fake)
-        results.append({"label": label, "confidence": round(float(confidence), 4)})
+        results.append({
+            "label": label,
+            "confidence": round(float(confidence), 4),
+            "proba_fake": round(float(proba_fake), 4),
+        })
 
     # Override CJK items: the model cannot judge non-English text honestly.
     for i, text in enumerate(texts):

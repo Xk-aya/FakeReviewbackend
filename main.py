@@ -165,15 +165,19 @@ def analyze_url(req: URLRequest):
         reviews = product["reviews"]
         results = predict_batch(reviews, use_ensemble=True)
 
-        flagged = []
+        all_results = []
         for i, r in enumerate(results):
-            if r["label"] == "fake":
-                flagged.append({
-                    "index": i,
-                    "text": reviews[i][:120],
-                    **r,
-                    "reasons": get_reason_tags(reviews[i])[:3]
-                })
+            all_results.append({
+                "index": i,
+                "text": reviews[i],
+                "label": r["label"],
+                "confidence": r["confidence"],
+                "proba_fake": r["proba_fake"],
+                "reasons": get_reason_tags(reviews[i])[:3],
+            })
+
+        flagged = [r for r in all_results if r["label"] == "fake"]
+        top_suspicious = sorted(flagged, key=lambda r: r["proba_fake"], reverse=True)[:3]
 
         return {
             "status": "success",
@@ -183,11 +187,15 @@ def analyze_url(req: URLRequest):
             "total_reviews": len(reviews),
             "flagged_count": len(flagged),
             "suspicious_pct": round(len(flagged) / len(reviews) * 100, 1),
-            "flagged": flagged,
-            "all_results": results,
+            "top_suspicious": top_suspicious,
+            "all_results": all_results,
         }
     else:
         # Return demo with default product
+        demo_flagged = [
+            {"index": 0, "text": "Absolutely amazing!!! Best ever!!! Must buy!!!", "label": "fake", "confidence": 0.87, "proba_fake": 0.87, "reasons": ["Excessive exclamation marks", "Exaggerated sentiment"]},
+            {"index": 3, "text": "Changed my life!!! Must buy!!!", "label": "fake", "confidence": 0.91, "proba_fake": 0.91, "reasons": ["Exaggerated sentiment", "Template/recommend phrase"]},
+        ]
         return {
             "status": "demo_mode",
             "message": "ASIN not found in demo database. Showing sample analysis.",
@@ -196,10 +204,8 @@ def analyze_url(req: URLRequest):
             "total_reviews": 5,
             "flagged_count": 2,
             "suspicious_pct": 40.0,
-            "flagged": [
-                {"index": 0, "text": "Absolutely amazing!!! Best ever!!!", "label": "fake", "confidence": 0.87, "reasons": ["Excessive exclamation marks", "Exaggerated sentiment"]},
-                {"index": 3, "text": "Changed my life!!! Must buy!!!", "label": "fake", "confidence": 0.91, "reasons": ["Exaggerated sentiment", "Template/recommend phrase"]},
-            ],
+            "top_suspicious": demo_flagged,
+            "flagged": demo_flagged,
         }
 
 
